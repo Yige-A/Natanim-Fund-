@@ -5,7 +5,7 @@ const { isTursoConfigured, pullFromTurso, pushToTurso } = require('./services/tu
 const { attachAuthContext } = require('./middleware/auth');
 const { requirePrivateChat } = require('./middleware/chatType');
 const { errorHandler } = require('./middleware/errorHandler');
-const { initScheduler, stopScheduler } = require('./services/scheduler');
+const { initScheduler, stopScheduler, getSchedulerStatus, runCronTick } = require('./services/scheduler');
 
 const { registerStartHandlers } = require('./handlers/start');
 const { registerMemberHandlers } = require('./handlers/member');
@@ -58,7 +58,7 @@ async function createBot() {
   return bot;
 }
 
-async function launchBotWithRetry(bot, maxRetries = 8, delayMs = 6000) {
+async function launchBotWithRetry(bot, maxRetries = 12, delayMs = 5000, onLaunch = null) {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       // Ensure no stale webhooks block long polling
@@ -69,11 +69,18 @@ async function launchBotWithRetry(bot, maxRetries = 8, delayMs = 6000) {
       }
 
       console.log(`[Bot] Launching Natanim Fund Telegram bot (attempt ${attempt}/${maxRetries})...`);
-      await bot.launch({
-        dropPendingUpdates: true,
-        allowedUpdates: ['message', 'callback_query', 'my_chat_member', 'chat_member'],
-      });
-      console.log('✅ Natanim Fund Bot is now online and listening for messages.');
+      await bot.launch(
+        {
+          dropPendingUpdates: true,
+          allowedUpdates: ['message', 'callback_query', 'my_chat_member', 'chat_member'],
+        },
+        () => {
+          console.log('✅ Natanim Fund Bot is now online and listening for messages.');
+          if (typeof onLaunch === 'function') {
+            onLaunch();
+          }
+        }
+      );
       return;
     } catch (err) {
       const isConflict = err.message && (err.message.includes('409') || err.message.includes('Conflict'));
@@ -96,16 +103,50 @@ async function launchBotWithRetry(bot, maxRetries = 8, delayMs = 6000) {
 }
 
 async function main() {
-  // Start minimal HTTP health check server immediately for cloud platforms (Render, Koyeb, etc.)
+  let botReady = false;
+
+  // Start minimal HTTP health check & cron endpoint server immediately for cloud platforms (Render, Koyeb, cron-job.org, etc.)
   const http = require('node:http');
   const port = process.env.PORT || 3000;
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = reqUrl.pathname;
+
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end();
+      return;
+    }
+
+    if (pathname === '/cron/tick') {
+      const configuredSecret = (process.env.CRON_SECRET || '').trim();
+      if (configuredSecret) {
+        const providedSecret = req.headers['x-cron-secret'] || reqUrl.searchParams.get('secret') || '';
+        if (providedSecret !== configuredSecret) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
+          return;
+        }
+      }
+      try {
+        const tickResult = await runCronTick();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ...tickResult, botReady }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'ok',
       service: 'Natanim Fund Telegram Bot',
+      botReady,
       uptime: process.uptime(),
       tursoConfigured: isTursoConfigured(),
+      scheduler: getSchedulerStatus(),
     }));
   });
   server.on('error', (err) => {
@@ -165,7 +206,9 @@ async function main() {
     }
 
     // Start Telegram polling with automatic conflict-retry
-    await launchBotWithRetry(bot);
+    await launchBotWithRetry(bot, 12, 5000, () => {
+      botReady = true;
+    });
 
     // Graceful Shutdown handlers
     const shutdown = async (signal) => {

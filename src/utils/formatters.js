@@ -29,8 +29,22 @@ function parseMoneyToCents(amountStr) {
   return Math.round(floatVal * 100);
 }
 
-function getCurrentYearMonth() {
+function getCurrentYearMonth(timezone = process.env.TIMEZONE || 'Africa/Addis_Ababa') {
   const now = new Date();
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+    }).formatToParts(now);
+    const year = parts.find((p) => p.type === 'year')?.value;
+    const month = parts.find((p) => p.type === 'month')?.value;
+    if (year && month) {
+      return `${year}-${month}`;
+    }
+  } catch (_) {
+    // Fallback to local server clock if timezone string is invalid
+  }
   const year = now.getFullYear();
   const month = String(now.getMonth() + 1).padStart(2, '0');
   return `${year}-${month}`;
